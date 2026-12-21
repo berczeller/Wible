@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog and the project uses Semantic Versioning.
 
+## [0.1.2] - 2026-12-21
+
+### Changed
+- Live cables share collision searches and reuse object bounds.
+- History checks focus on edited cables.
+
+### Fixed
+- Cables drop when a support moves away or is deleted.
+- Thin colliders update cable sampling immediately.
+- Save as Mesh preserves custom properties and compatible modifiers.
+
 ## [0.1.1] - 2026-11-25
 
 ### Changed
