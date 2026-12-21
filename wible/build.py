@@ -6,17 +6,11 @@ import math
 
 import bpy
 from mathutils import Matrix, Vector
-from mathutils.bvhtree import BVHTree
 
-from . import solver
+from . import collision, solver
 
 COLLECTION_NAME = "Wible"
 STROKE_KEY = "wible_stroke"
-
-# Collider BVH trees in world space, keyed by object name. Entries hold the
-# matrix they were built with; geometry edits clear them from the depsgraph handler.
-_collider_cache = {}
-
 
 def ensure_collection(scene):
     coll = bpy.data.collections.get(COLLECTION_NAME)
@@ -85,48 +79,6 @@ def catenary_a(settings):
 
 # Colliders
 
-def clear_collider_cache(names=None):
-    if names is None:
-        _collider_cache.clear()
-    else:
-        for name in names:
-            _collider_cache.pop(name, None)
-
-
-def _collider_tree(obj, depsgraph):
-    key = tuple(c for row in obj.matrix_world for c in row)
-    cached = _collider_cache.get(obj.name)
-    if cached is not None and cached[0] == key:
-        return cached[1]
-
-    import numpy as np
-
-    obj_eval = obj.evaluated_get(depsgraph)
-    try:
-        mesh = obj_eval.to_mesh()
-    except RuntimeError:
-        return None
-    tree = None
-    if mesh is not None and len(mesh.polygons):
-        # Bulk copies instead of a Python loop per vertex: this runs again
-        # every time a collider moves.
-        count = len(mesh.vertices)
-        co = np.empty(count * 3, dtype=np.float32)
-        mesh.vertices.foreach_get("co", co)
-        mw = np.array(obj_eval.matrix_world, dtype=np.float64)
-        co = co.reshape(count, 3) @ mw[:3, :3].T + mw[:3, 3]
-        mesh.calc_loop_triangles()
-        tris = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
-        mesh.loop_triangles.foreach_get("vertices", tris)
-        tree = BVHTree.FromPolygons(co.tolist(), tris.reshape(-1, 3).tolist())
-    obj_eval.to_mesh_clear()
-    _collider_cache[obj.name] = (key, tree)
-    return tree
-
-
-COLLIDER_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
-
-
 def wire_bounds(obj):
     """World box the curve can reach: around its points, extended down
     and sideways by how far its slack lets it hang or swing."""
@@ -139,95 +91,6 @@ def wire_bounds(obj):
     reach = max(lengths) * 0.5 + obj.wible.depth + obj.wible.drape_gap
     margin = Vector((reach, reach, reach))
     return lo - margin, hi + margin
-
-
-def _world_box(o):
-    corners = [o.matrix_world @ Vector(c) for c in o.bound_box]
-    return (
-        Vector((min(c.x for c in corners), min(c.y for c in corners), min(c.z for c in corners))),
-        Vector((max(c.x for c in corners), max(c.y for c in corners), max(c.z for c in corners))),
-    )
-
-
-def _overlaps(a, b):
-    return all(a[0][i] <= b[1][i] and b[0][i] <= a[1][i] for i in range(3))
-
-
-def collider_objects(settings, exclude):
-    """Objects the curve collides with: its Drape Over collection, or,
-    with none set, every visible object near it. Other curves and
-    Wible's own helpers never count."""
-    coll = settings.drape_collection
-    if coll is not None:
-        candidates = list(coll.all_objects)
-    else:
-        scene = scene_of(exclude) if exclude is not None else bpy.context.scene
-        candidates = [o for o in scene.objects if o.visible_get()]
-    bounds = wire_bounds(exclude) if exclude is not None else None
-    out = []
-    for o in candidates:
-        if o == exclude or o.wible.is_wire or o.type not in COLLIDER_TYPES:
-            continue
-        if o.get(HANDLE_KEY) is not None:
-            continue
-        if bounds is not None and not _overlaps(bounds, _world_box(o)):
-            continue
-        out.append(o)
-    return out
-
-
-def _make_nearest(trees):
-    if not trees:
-        return None
-
-    def nearest(p):
-        point = Vector(p)
-        best = None
-        for tree in trees:
-            loc, normal, _index, dist = tree.find_nearest(point)
-            if loc is not None and (best is None or dist < best[2]):
-                best = (loc, normal, dist)
-        if best is None:
-            return None
-        loc, normal, dist = best
-        if dist <= 1e-6:
-            return tuple(loc), tuple(normal)
-        direction = (point - loc) / dist
-        # Inside the mesh the offset runs straight against the face normal.
-        # Anything else is outside, near an edge or corner: there the face
-        # normal says nothing about which side the point is on, so push along
-        # the offset instead and let the wire slide over the edge.
-        if direction.dot(normal) < -0.9:
-            return tuple(loc), tuple(normal)
-        return tuple(loc), tuple(direction)
-
-    return nearest
-
-
-def _make_cast(trees):
-    if not trees:
-        return None
-
-    def cast(start, end):
-        a = Vector(start)
-        direction = Vector(end) - a
-        distance = direction.length
-        if distance < 1e-9:
-            return None
-        direction /= distance
-        best = None
-        for tree in trees:
-            loc, normal, _index, dist = tree.ray_cast(a, direction, distance)
-            if loc is not None and (best is None or dist < best[2]):
-                best = (loc, normal, dist)
-        if best is None:
-            return None
-        loc, normal, _dist = best
-        if normal.dot(direction) > 0.0:
-            normal = -normal
-        return tuple(loc), tuple(normal)
-
-    return cast
 
 
 # Points
@@ -500,10 +363,6 @@ def keep_length(obj):
 
 # Shape
 
-# Samples per span, per curve, for a short while: the live physics asks
-# every frame and finding colliders isn't free.
-_samples_cache = {}
-SAMPLES_CACHE_SECONDS = 0.25
 # Safety limits on how finely a curve is sampled near colliders: points
 # per span, and in total for one curve (physics and collision checks
 # grow with the number of points).
@@ -511,22 +370,18 @@ MAX_SAMPLES_PER_SPAN = 96
 MAX_SAMPLES_TOTAL = 600
 
 
-def samples_per_span(obj):
+def samples_per_span(obj, colliders=None):
     """Points per span of the sampled curve. With colliders around, the
     spacing shrinks to about a third of the thinnest one, so several points
     rest on it; a single point on a round object would slide off and let the
     segments either side pass through."""
-    import time
     s = obj.wible
     base = max(s.point_count, 2)
     if not (s.gravity and s.drape):
         return base
-    now = time.perf_counter()
-    cached = _samples_cache.get(obj.name)
-    if cached is not None and now - cached[0] < SAMPLES_CACHE_SECONDS and cached[1] == base:
-        return cached[2]
     count = max(base, solver.DRAPE_MIN_POINTS // 2)
-    colliders = collider_objects(s, obj)
+    if colliders is None:
+        colliders = collision.collider_objects(s, obj)
     if colliders:
         thinnest = min(max(min(o.dimensions), 1e-3) for o in colliders)
         target = max(thinnest / 3.0, s.depth * 2.0, 0.01)
@@ -534,7 +389,6 @@ def samples_per_span(obj):
         count = max(count, int(math.ceil(longest / target)))
     spans = max(len(solver.hard_spans(point_kinds(obj))), 1)
     count = min(count, MAX_SAMPLES_PER_SPAN, max(base, MAX_SAMPLES_TOTAL // spans))
-    _samples_cache[obj.name] = (now, base, count)
     return count
 
 
@@ -548,20 +402,7 @@ def point_total(obj):
     return sample_layout(obj)[0]
 
 
-def collision_funcs(obj, depsgraph=None):
-    """(nearest, cast) for the wire's colliders, or (None, None)."""
-    s = obj.wible
-    if not s.drape:
-        return None, None
-    if depsgraph is None:
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-    trees = [t for t in (_collider_tree(o, depsgraph) for o in collider_objects(s, obj)) if t is not None]
-    if not trees:
-        return None, None
-    return _make_nearest(trees), _make_cast(trees)
-
-
-def hanging_points(obj, count=None):
+def hanging_points(obj):
     """Rest shape without colliders, world space. Cheap enough per frame."""
     points = [tuple(p) for p in point_positions(obj)]
     if len(points) < 2:
@@ -589,9 +430,10 @@ def rest_points(obj, depsgraph=None, start=None, max_frames=None):
     ensure_length(obj)
     kinds = point_kinds(obj)
     strengths = point_strengths(obj)
-    per = samples_per_span(obj)
+    colliders = collision.collider_objects(s, obj) if s.drape else []
+    per = samples_per_span(obj, colliders)
     hang = solver.solve_path(points, kinds, strengths, run_lengths(obj), per)
-    nearest, cast = collision_funcs(obj, depsgraph)
+    nearest, cast = collision.collision_funcs(obj, depsgraph, colliders)
     if nearest is None:
         return hang
     return _settle_on_colliders(obj, points, kinds, strengths, per, hang, nearest, cast, start, max_frames)
@@ -729,7 +571,7 @@ def write_curve(obj, world_points):
     curve.use_fill_caps = s.fill_caps
 
     from . import live
-    live.remember(obj.name, world_points)
+    live.remember(obj, world_points)
 
     inv = mw.inverted_safe()
     pts = [inv @ Vector(p) for p in world_points]
@@ -936,7 +778,7 @@ def shown_points(obj):
     current = live.current_points(obj)
     if current:
         return current
-    last = live._last_drawn.get(obj.name)
+    last = live._last_drawn.get(obj.session_uid)
     return list(last) if last and len(last) >= 2 else None
 
 

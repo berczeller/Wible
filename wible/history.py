@@ -18,9 +18,24 @@ INDEX_KEY = "wible_history_index"
 SIG_KEY = "wible_history_sig"
 CHECK_INTERVAL = 0.4
 
-# Signature seen at the previous check, per object name: a change is recorded
+# Signature seen at the previous check, per session UID: a change is recorded
 # once it has held still for one check.
 _pending = {}
+_dirty = {}
+_checks = 0
+
+
+def mark(obj):
+    if obj.wible.is_wire and not obj.wible.accepted:
+        _dirty[obj.session_uid] = obj.name
+
+
+def clear():
+    global _checks
+    _checks = 0
+    _dirty.clear()
+    _pending.clear()
+
 
 
 def _setting_names():
@@ -116,7 +131,7 @@ def restore(obj, index):
     build.ensure_handles(obj)
 
     _save(obj, history)
-    _pending.pop(obj.name, None)
+    _pending.pop(obj.session_uid, None)
     live.forget(obj)
     build.rebuild(obj)
     live.settle_at_rest(obj)
@@ -163,25 +178,25 @@ def _tick():
         _remember_active_wire()
         if live.transform_running():
             return CHECK_INTERVAL
-        names = set()
-        for obj in _live_wires():
-            names.add(obj.name)
-            if live.current_points(obj) is not None:
-                # Still swinging; record once it has settled.
-                _pending.pop(obj.name, None)
-                continue
-            sig = history_stack.signature(capture(obj))
-            if sig == obj.get(SIG_KEY):
-                _pending.pop(obj.name, None)
-                continue
-            if _pending.get(obj.name) == sig:
-                record(obj)
-                _pending.pop(obj.name, None)
-            else:
-                _pending[obj.name] = sig
-        for name in list(_pending):
-            if name not in names:
-                del _pending[name]
+        global _checks
+        if _checks % 40 == 0:
+            for obj in _live_wires():
+                mark(obj)
+        _checks += 1
+        for uid, name in list(_dirty.items()):
+            obj = live._resolve(uid, name)
+            if obj is not None and obj.type == "CURVE" and obj.wible.is_wire and not obj.wible.accepted:
+                if live.current_points(obj) is not None:
+                    _pending.pop(uid, None)
+                    continue
+                sig = history_stack.signature(capture(obj))
+                if sig != obj.get(SIG_KEY):
+                    if _pending.get(uid) != sig:
+                        _pending[uid] = sig
+                        continue
+                    record(obj)
+            _dirty.pop(uid, None)
+            _pending.pop(uid, None)
     except ReferenceError:
         _pending.clear()
     except Exception:
@@ -243,5 +258,5 @@ def register():
 def unregister():
     if bpy.app.timers.is_registered(_tick):
         bpy.app.timers.unregister(_tick)
-    _pending.clear()
+    clear()
     bpy.utils.unregister_class(WIBLE_OT_history_jump)

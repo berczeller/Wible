@@ -11,7 +11,7 @@ import bpy
 from bpy.app.handlers import persistent
 from mathutils import Vector
 
-from . import build, sim
+from . import build, collision, sim
 
 FRAME = 1.0 / 60.0
 MAX_DT = 1.0 / 20.0
@@ -31,8 +31,8 @@ DRAG_PREVIEW_FRAMES = 30
 
 
 class WireState:
-    def __init__(self, points, uid=None):
-        self.uid = uid  # the object's session_uid, to follow renames
+    def __init__(self, points, name):
+        self.name = name
         self.rope = sim.Rope(points)
         self.ends = None
         self.idle = 0.0
@@ -70,31 +70,40 @@ def settle_at_rest(obj):
     if not build.uses_physics(obj):
         return
     count = build.point_total(obj)
-    points = _last_drawn.get(obj.name)
+    points = _last_drawn.get(obj.session_uid)
     if points is None or len(points) != count:
         return
-    state = WireState(points, obj.session_uid)
+    state = WireState(points, obj.name)
     state.ends = _positions(obj)
     state.phase = "ASLEEP"
-    _states[obj.name] = state
+    _states[obj.session_uid] = state
 
 
 def current_points(obj):
-    state = _states.get(obj.name)
+    state = _states.get(obj.session_uid)
     if state is None or state.phase == "ASLEEP":
         return None
     return state.rope.points()
 
 
-def remember(name, world_points):
-    _last_drawn[name] = [tuple(p) for p in world_points]
+def remember(obj, world_points):
+    from . import history
+    history.mark(obj)
+    _last_drawn[obj.session_uid] = [tuple(p) for p in world_points]
 
 
 def forget(obj):
-    _states.pop(obj.name, None)
+    collision.forget(obj.session_uid)
+    _last_drawn.pop(obj.session_uid, None)
+    _states.pop(obj.session_uid, None)
 
 
 def clear():
+    from . import history
+    history.clear()
+    collision.clear()
+    _unsettled.clear()
+    _after_undo.clear()
     _states.clear()
     _last_drawn.clear()
 
@@ -134,7 +143,7 @@ def wake(obj, force=True):
     if not build.uses_physics(obj):
         return
     count = build.point_total(obj)
-    state = _states.get(obj.name)
+    state = _states.get(obj.session_uid)
     if state is not None and not force and state.rope.count == count:
         if state.phase != "ASLEEP":
             # Already simulating: the step itself notices real end movement.
@@ -145,13 +154,13 @@ def wake(obj, force=True):
         if not _ends_moved(obj, state):
             return
     if state is None or state.rope.count != count:
-        start = _last_drawn.get(obj.name)
+        start = _last_drawn.get(obj.session_uid)
         if start is None or len(start) != count:
-            start = build.hanging_points(obj, count)
+            start = build.hanging_points(obj)
         if len(start) < 2:
             return
-        state = WireState(start, obj.session_uid)
-        _states[obj.name] = state
+        state = WireState(start, obj.name)
+        _states[obj.session_uid] = state
     if force:
         # Treat as moved so rest lengths are refreshed for the new settings.
         state.ends = None
@@ -163,17 +172,17 @@ def wake(obj, force=True):
 
 def _refresh_rest_lengths(obj, state):
     """Segment lengths from the rest shape (no colliders) at the current points."""
-    hang = build.hanging_points(obj, state.rope.count)
+    hang = build.hanging_points(obj)
     if len(hang) == state.rope.count:
         state.segments = sim.segment_lengths(hang)
     return hang
 
 
-def _pins_and_guides(obj, positions):
+def _pins_and_guides(obj, positions, colliders):
     """Rope indices pinned at anchors/supports, and guide pulls."""
     from . import solver
-    count, where = build.sample_layout(obj)
     kinds = build.point_kinds(obj)
+    count, where = solver.sample_layout(positions, kinds, build.samples_per_span(obj, colliders))
     strengths = build.point_strengths(obj)
     pins = {}
     guides = []
@@ -210,19 +219,20 @@ def _step_wire(obj, state, dt, transforming):
         state.idle += dt
 
     rope = state.rope
-    count, pins, guides = _pins_and_guides(obj, positions)
+    colliders = collision.collider_objects(s, obj) if s.drape else []
+    count, pins, guides = _pins_and_guides(obj, positions, colliders)
     if count != rope.count:
         # The sample count changed (colliders came near, or points were
         # added): carry the current shape over so the swing goes on.
         shape = [tuple(p) for p in build.resample([Vector(p) for p in rope.points()], count)]
         rope.reset(shape)
-        hang = build.hanging_points(obj, count)
+        hang = build.hanging_points(obj)
         state.segments = sim.segment_lengths(hang if len(hang) == count else shape)
     if state.phase == "SWING":
-        nearest, cast = build.collision_funcs(obj)
+        nearest, cast = collision.collision_funcs(obj, colliders=colliders)
         hang = None
         if state.idle > IDLE_BEFORE_SETTLE and nearest is None:
-            hang = build.hanging_points(obj, rope.count)
+            hang = build.hanging_points(obj)
             if len(hang) != rope.count:
                 hang = None
         rope.step(
@@ -244,7 +254,7 @@ def _step_wire(obj, state, dt, transforming):
             state.blend_time = 0.0
 
     if state.phase == "BLEND":
-        nearest, _cast = build.collision_funcs(obj)
+        nearest, _cast = collision.collision_funcs(obj, colliders=colliders)
         # Target points sit exactly at the gap; a hair less keeps them from
         # being pushed off their own rest position.
         rope.blend(state.target, 1.0 - math.exp(-BLEND_RATE * dt), nearest, s.depth + s.drape_gap - 1e-4)
@@ -265,18 +275,11 @@ def _step_wire(obj, state, dt, transforming):
     return True
 
 
-def _find_renamed(name, state):
-    """The object a state belonged to after a rename, re-keyed, or None."""
-    if state.uid is None:
-        return None
-    for obj in bpy.data.objects:
-        if obj.session_uid == state.uid:
-            _states.pop(name, None)
-            _states[obj.name] = state
-            if name in _last_drawn:
-                _last_drawn[obj.name] = _last_drawn.pop(name)
-            return obj
-    return None
+def _resolve(uid, name):
+    obj = bpy.data.objects.get(name)
+    if obj is not None and obj.session_uid == uid:
+        return obj
+    return next((o for o in bpy.data.objects if o.session_uid == uid), None)
 
 
 def _tick():
@@ -291,14 +294,14 @@ def _tick():
     awake = False
     _busy = True
     try:
-        for name, state in list(_states.items()):
+        for uid, state in list(_states.items()):
             if state.phase == "ASLEEP":
                 continue
-            obj = bpy.data.objects.get(name)
-            if obj is None:
-                obj = _find_renamed(name, state)
+            obj = _resolve(uid, state.name)
+            if obj is not None:
+                state.name = obj.name
             if obj is None or not build.uses_physics(obj):
-                _states.pop(name, None)
+                _states.pop(uid, None)
                 if obj is not None and obj.type == "CURVE" and obj.wible.is_wire:
                     build.write_curve(obj, build.rest_points(obj))
                 continue
@@ -306,13 +309,13 @@ def _tick():
                 if _step_wire(obj, state, dt, transforming):
                     awake = True
             except ReferenceError:
-                _states.pop(obj.name, None)
+                _states.pop(obj.session_uid, None)
             except Exception:
                 # One curve's error must not stop the others (Blender drops
                 # a timer that raises).
                 import traceback
                 traceback.print_exc()
-                _states.pop(obj.name, None)
+                _states.pop(obj.session_uid, None)
     finally:
         _busy = False
 
@@ -338,57 +341,72 @@ def on_depsgraph_update(scene, depsgraph):
     if _busy:
         return
 
+    from . import history
     wires = {}
-    changed_colliders = set()
+    changed = {}
+    structural = False
+    scene_updated = False
     for update in depsgraph.updates:
         ob = update.id
+        if isinstance(ob, bpy.types.Scene):
+            scene_updated = True
+        if isinstance(ob, bpy.types.Collection):
+            structural = True
         if not isinstance(ob, bpy.types.Object):
             continue
-        original = ob.original if ob.original is not None else ob
-        if update.is_updated_geometry:
-            build.clear_collider_cache([original.name])
-        if not (update.is_updated_transform or update.is_updated_geometry):
-            continue
+        original = ob.original or ob
         wire = _wire_for(original)
         if wire is not None:
+            history.mark(wire)
             if update.is_updated_transform:
-                wires[wire.name] = wire
-        else:
-            changed_colliders.add(original.name)
+                wires[wire.session_uid] = wire
+        elif collision.eligible(original):
+            collision.invalidate(original)
+            changed[original.session_uid] = original
 
-    # Curves whose colliders moved or changed shape. Their own points
-    # didn't move, so they must be re-solved even if asleep (force).
     pushed = set()
-    if changed_colliders:
-        changed = [bpy.data.objects.get(name) for name in changed_colliders]
-        changed = [o for o in changed if o is not None and o.type in build.COLLIDER_TYPES
-                   and o.get(build.HANDLE_KEY) is None]
-        for wire in scene.objects if changed else ():
+    if structural:
+        collision.reset_indices()
+    # Blender also reports a scene-only update for local visibility toggles.
+    visibility = scene_updated and not (changed or wires)
+    if changed or structural or visibility:
+        boxes = [] if structural else [(o, collision._world_box(o)) for o in changed.values()]
+        for wire in scene.objects:
+            if wire.type != "CURVE":
+                continue
             s = wire.wible
-            if wire.type != "CURVE" or not s.is_wire or s.accepted or not (s.gravity and s.drape):
+            if not s.is_wire or s.accepted or not (s.gravity and s.drape):
                 continue
-            if wire.name in wires:
-                continue
-            if s.drape_collection is not None:
-                hit = any(o.name in changed_colliders for o in s.drape_collection.all_objects)
+            uid = wire.session_uid
+            if structural or visibility:
+                hit = collision.contacts_changed(wire) or collision.affected(uid, changed)
+                if not hit and uid in wires:
+                    state = _states.get(uid)
+                    if state and not _ends_moved(wire, state):
+                        wires.pop(uid)
             else:
+                hit = collision.affected(uid, changed)
+            if not hit and not (structural or visibility):
                 bounds = build.wire_bounds(wire)
-                hit = bounds is not None and any(build._overlaps(bounds, build._world_box(o)) for o in changed)
+                coll = s.drape_collection
+                hit = bounds is not None and any(
+                    collision._overlaps(bounds, box) and (coll is None or o.name in coll.all_objects)
+                    for o, box in boxes)
             if hit:
-                wires[wire.name] = wire
-                pushed.add(wire.name)
+                wires[uid] = wire
+                pushed.add(uid)
 
     for wire in wires.values():
         if wire.type != "CURVE" or wire.wible.accepted:
             continue
         if build.uses_physics(wire):
-            wake(wire, force=wire.name in pushed)
+            wake(wire, force=wire.session_uid in pushed)
         elif wire.wible.gravity or wire.wible.is_wire:
             build.keep_length(wire)
             if transform_running() and wire.wible.gravity and wire.wible.drape:
                 # A quick settle from the last shape while dragging; the
                 # full one runs when the drag ends.
-                start = _last_drawn.get(wire.name)
+                start = _last_drawn.get(wire.session_uid)
                 build.write_curve(wire, build.rest_points(
                     wire, depsgraph, start=start, max_frames=DRAG_PREVIEW_FRAMES))
                 _settle_later(wire)
@@ -401,7 +419,7 @@ _unsettled = set()
 
 
 def _settle_later(wire):
-    _unsettled.add(wire.name)
+    _unsettled.add((wire.session_uid, wire.name))
     if not bpy.app.timers.is_registered(_settle_unsettled):
         bpy.app.timers.register(_settle_unsettled, first_interval=0.1)
 
@@ -415,8 +433,8 @@ def _settle_unsettled():
     _unsettled.clear()
     _busy = True
     try:
-        for name in names:
-            wire = bpy.data.objects.get(name)
+        for uid, name in names:
+            wire = _resolve(uid, name)
             if wire is None or wire.type != "CURVE" or not wire.wible.is_wire or wire.wible.accepted:
                 continue
             try:
@@ -439,15 +457,18 @@ def _cleanup_handles():
         if parent is None or not parent.wible.is_wire or parent.wible.accepted:
             if ob.users_scene:
                 bpy.data.objects.remove(ob)
-    return 2.0
+    valid = {ob.session_uid for ob in bpy.data.objects}
+    for uid in (_states.keys() | _last_drawn.keys()) - valid:
+        _states.pop(uid, None)
+        _last_drawn.pop(uid, None)
+        collision.forget(uid)
+    return 15.0
 
 
 @persistent
 def on_load(_dummy):
     global _ticking
-    build.clear_collider_cache()
     clear()
-    _unsettled.clear()
     _ticking = False  # Blender dropped the timer with the old file
 
 
@@ -456,8 +477,7 @@ def on_undo(_scene, _dummy=None):
     # Undo restores data but not our in-memory ropes or collider trees.
     # Curves that were moving may have been saved mid-swing: settle them
     # into their rest shape.
-    moving = [name for name, state in _states.items() if state.phase != "ASLEEP"]
-    build.clear_collider_cache()
+    moving = [(uid, state.name) for uid, state in _states.items() if state.phase != "ASLEEP"]
     clear()
     # Always run it: it also refreshes the world matrices undo leaves stale,
     # before any other timer reads point positions.
@@ -486,8 +506,8 @@ def _settle_after_undo():
     # evaluation). Evaluate first, or the curve is solved as if it sat at
     # the world origin and ends up drawn away from its handles.
     _update_view_layers()
-    for name in names:
-        obj = bpy.data.objects.get(name)
+    for uid, name in names:
+        obj = _resolve(uid, name)
         if obj is None or obj.type != "CURVE" or not obj.wible.is_wire or obj.wible.accepted:
             continue
         try:
@@ -523,4 +543,3 @@ def unregister():
             bpy.app.timers.unregister(fn)
     _ticking = False
     clear()
-    build.clear_collider_cache()

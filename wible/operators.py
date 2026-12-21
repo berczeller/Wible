@@ -59,7 +59,16 @@ def draw_mesh_options(layout, settings, caps=True, shading=True, trim_on=False):
     col.prop(settings, "uv_padding")
 
 
-def _replace_object(old, new, view_layer):
+def _can_replace(obj, report):
+    for owner in (obj, obj.data):
+        animation = owner.animation_data
+        if animation and (animation.action or animation.drivers or animation.nla_tracks):
+            report({"WARNING"}, f"Skipped {obj.name} to preserve its animation")
+            return False
+    return True
+
+
+def _replace_object(old, new, view_layer, report):
     """Put `new` where `old` was (collections, parent, transform, name) and
     delete `old` with its data."""
     new.parent = old.parent
@@ -67,8 +76,19 @@ def _replace_object(old, new, view_layer):
     new.matrix_world = old.matrix_world.copy()
     for coll in old.users_collection:
         coll.objects.link(new)
-    for child in old.children:
-        child.parent = new
+    for key in old.keys():
+        if key != "wible" and key not in new:
+            new[key] = old[key]
+    with bpy.context.temp_override(object=old, active_object=old, selected_objects=[old, new],
+                                   selected_editable_objects=[old, new]):
+        if old.modifiers:
+            bpy.ops.object.modifiers_copy_to_selected()
+        if old.constraints:
+            bpy.ops.object.constraints_copy()
+    skipped = [m.name for m in old.modifiers if new.modifiers.get(m.name) is None]
+    if skipped:
+        report({"WARNING"}, f"{old.name} skipped incompatible modifiers: {', '.join(skipped)}")
+    old.user_remap(new)
     selected = old.select_get(view_layer=view_layer)
     name = old.name
     data = old.data
@@ -162,6 +182,8 @@ class WIBLE_OT_accept_mesh(bpy.types.Operator):
         new_active = None
         created = []
         for obj in wires:
+            if not _can_replace(obj, self.report):
+                continue
             # A saved curve is converted as it is; only live curves are
             # settled first (finalize would re-solve a saved one).
             live_curve = not obj.wible.accepted
@@ -186,7 +208,7 @@ class WIBLE_OT_accept_mesh(bpy.types.Operator):
             new[MESH_OPTIONS_KEY] = {name: getattr(self, name) for name in props.MESH_OPTIONS}
             if obj == active:
                 new_active = new
-            _replace_object(obj, new, context.view_layer)
+            _replace_object(obj, new, context.view_layer, self.report)
             created.append(new)
 
         for new in created:
@@ -223,6 +245,8 @@ class WIBLE_OT_edit_wire(bpy.types.Operator):
                 build.ensure_handles(obj)
                 build.rebuild(obj)
                 continue
+            if not _can_replace(obj, self.report):
+                continue
             if build.STROKE_KEY not in obj:
                 self.report({"WARNING"}, f"{obj.name} has no stored points to edit")
                 continue
@@ -235,7 +259,7 @@ class WIBLE_OT_edit_wire(bpy.types.Operator):
             new.wible.accepted = True  # keep the update callbacks quiet until placed
             if obj == active:
                 new_active = new
-            _replace_object(obj, new, context.view_layer)
+            _replace_object(obj, new, context.view_layer, self.report)
             new.wible.accepted = False
             build.ensure_length(new)
             build.ensure_handles(new)

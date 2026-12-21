@@ -186,7 +186,7 @@ class _Tool:
             s = obj.wible
             if obj.type != "CURVE" or not s.is_wire or s.accepted or not obj.visible_get():
                 continue
-            samples = live._last_drawn.get(obj.name)
+            samples = live._last_drawn.get(obj.session_uid)
             if not samples:
                 continue
             screen = [view3d_utils.location_3d_to_region_2d(region, rv3d, Vector(p)) for p in samples]
